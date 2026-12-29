@@ -1,0 +1,307 @@
+import {dbDate,dayText} from '../../common/date';
+import { CacheService } from '../../common/cache.service';
+import { linesTotal, subtract } from '../../common/money';
+import { BadRequestException, ForbiddenException, Injectable, NotFoundException, ConflictException } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
+import { AuthUser } from '../../auth/auth.service';
+import { PrismaService } from '../../common/prisma.service';
+import { isoDate, prettyDate, prettyTime } from '../../common/date';
+import { RealtimeGateway } from '../../common/realtime';
+import { OrderDto, OrderPatchDto, OrderLineDto } from './dto';
+import { OrderQueryDto } from './query.dto';
+
+type Tx = Prisma.TransactionClient;
+
+type OrderWithItems = Prisma.OrderGetPayload<{ include: { items: true } }>;
+
+const withItems = { items: true } as const;
+
+/** Upper bound for one response; the UI tells the user when it is reached. */
+const MAX_ROWS = 10000;
+
+@Injectable()
+export class OrdersService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly rt: RealtimeGateway,
+    private readonly cache: CacheService,
+  ) {}
+
+  view(o: OrderWithItems, emails: Map<string, string>, user: AuthUser, returnedCredit = 0) {
+    const total = o.total.toNumber();
+    const advance = o.advance.toNumber();
+    return {
+      id: o.code, _id: o.id, backendId: o.code,
+      customer: o.customer, shop: o.shop, phone: o.phone, salesman: o.salesman,
+      shopId: o.shopId, shopName: o.shop, shopOwner: o.customer,
+      salesmanName: o.salesman, salesmanEmail: o.salesmanId ? emails.get(o.salesmanId) : undefined,
+      payment: o.payment, advance, total, returnedCredit,
+      baki: o.payment === 'Udaar' ? Math.max(0, subtract(subtract(total, advance), returnedCredit)) : 0,
+      status: o.status, priceMode: o.priceMode,
+      date: prettyDate(o.createdAt), time: prettyTime(o.createdAt), createdAt: o.createdAt.getTime(),
+      products: o.items.map((i) => ({
+        id: i.productId, name: i.name, qty: i.qty, price: i.price.toNumber(), ctn: i.ctn,
+        ...(user.role === 'admin' && { cost: i.cost.toNumber() }),
+      })),
+    };
+  }
+
+  private async emails(tenantId: string) {
+    const rows = await this.prisma.user.findMany({
+      where: { tenantId, role: 'salesman' }, select: { id: true, email: true },
+    });
+    return new Map(rows.map((r) => [r.id, r.email]));
+  }
+
+  /**
+   * Returns a bounded slice of history, oldest first. Years of invoices are never sent at once:
+   * default is the last 30 days; `search` looks through all history; `shopId` / `salesmanId`
+   * give one customer's or order taker's records.
+   */
+  list(user: AuthUser, q: OrderQueryDto = {}) {
+    const key = `orders:${user.role === 'salesman' ? user.id : 'admin'}:${JSON.stringify(q)}`;
+    return this.cache.remember(user.tenantId, key, () => this.load(user, q));
+  }
+
+  private async load(user: AuthUser, q: OrderQueryDto) {
+    const isSalesman = user.role === 'salesman';
+    const since = new Date(Date.now() - (q.days ?? (isSalesman ? 90 : 30)) * 86400000);
+    const where: Prisma.OrderWhereInput = { tenantId: user.tenantId };
+    if (isSalesman) where.salesmanId = user.id;
+    else if (q.salesmanId) where.salesmanId = q.salesmanId;
+    if (q.shopId) where.shopId = q.shopId;
+
+    if (q.search) {
+      const contains = { contains: q.search, mode: 'insensitive' as const };
+      where.OR = [{ code: contains }, { shop: contains }, { customer: contains }, { phone: contains }];
+    } else if (isSalesman) {
+      // Unpaid credit stays visible however old it is, so it can still be collected.
+      where.OR = [{ createdAt: { gte: since } }, { payment: 'Udaar', status: { not: 'cancelled' } }];
+    } else if (!q.shopId && !q.salesmanId) {
+      where.createdAt = { gte: since };
+    }
+
+    const rows = await this.prisma.order.findMany({
+      where, include: withItems, orderBy: { createdAt: 'desc' }, take: q.search ? 500 : MAX_ROWS,
+    });
+    const emails = await this.emails(user.tenantId);
+    const credits = await this.prisma.$queryRaw<{ orderId: string; credit: number }[]>`
+      SELECT "orderId", SUM(total - "cashRefund")::float8 AS credit FROM "SalesReturn"
+      WHERE "tenantId" = ${user.tenantId} GROUP BY "orderId"`;
+    const creditOf = new Map(credits.map((c) => [c.orderId, c.credit]));
+    const linked = await this.prisma.udharEntry.groupBy({by:['relatedEntryId'],where:{tenantId:user.tenantId,type:'payment',relatedEntryId:{startsWith:'sync_'},NOT:{id:{startsWith:'ret_'}}},_sum:{udharAmt:true}})
+    const paid=new Map(linked.map(r=>[r.relatedEntryId,-Number(r._sum.udharAmt)]))
+    return rows.reverse().map(o=>{const v=this.view(o,emails,user,creditOf.get(o.id));const settled=paid.get('sync_'+o.code)||0;return {...v,settled,baki:Math.max(0,subtract(v.baki,settled))}});
+  }
+
+  /** Serialises writes per tenant so numbering and stock stay consistent. */
+  private transaction<T>(tenantId: string, work: (tx: Tx) => Promise<T>) {
+    return this.prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${tenantId}))`;
+      return work(tx);
+    }, { timeout: 20000, maxWait: 10000 });
+  }
+
+  private async buildLines(tx: Tx, user: AuthUser, lines: OrderLineDto[], previous?: OrderWithItems) {
+    const products = await tx.product.findMany({ where: { tenantId: user.tenantId } });
+    const byName = new Map(products.map((p) => [p.name.toLowerCase(), p]));
+    return lines.map((l) => {
+      const p = byName.get(l.name.trim().toLowerCase());
+      const old = previous?.items.find((i) => i.name.toLowerCase() === l.name.trim().toLowerCase());
+      let price = l.price;
+      if (user.role === 'salesman') {
+        // Order takers cannot choose prices.
+        if (!p) throw new BadRequestException(`Product "${l.name}" not found.`);
+        price = old ? old.price.toNumber() : (p.wholesale.toNumber() || p.selling.toNumber());
+      }
+      return {
+        productId: p?.id ?? null, name: p?.name ?? l.name.trim(), qty: l.qty, price,
+        cost: old?.cost.toNumber() ?? p?.purchase.toNumber() ?? 0, ctn: l.ctn ?? 0,
+      };
+    });
+  }
+
+  private async takeStock(tx: Tx, lines: { productId: string | null; name: string; qty: number }[]) {
+    for (const l of lines) {
+      if (!l.productId) continue;
+      const res = await tx.product.updateMany({
+        where: { id: l.productId, stock: { gte: l.qty } },
+        data: { stock: { decrement: l.qty } },
+      });
+      if (!res.count) throw new BadRequestException(`Insufficient stock for "${l.name}".`);
+    }
+  }
+
+  private async returnStock(tx: Tx, order: OrderWithItems) {
+    for (const i of order.items) {
+      if (i.productId) {
+        await tx.product.updateMany({ where: { id: i.productId }, data: { stock: { increment: i.qty } } });
+      }
+    }
+  }
+
+  private async assertNoReturns(tx: Tx, order: OrderWithItems) {
+    if(await tx.udharEntry.count({where:{tenantId:order.tenantId,relatedEntryId:'sync_'+order.code,id:{startsWith:'fund_'}}}))throw new ConflictException('This bill has customer allocations.');
+    if (await tx.salesReturn.count({ where: { tenantId: order.tenantId, orderId: order.id } })) {
+      throw new ConflictException('Cancel the return linked to this invoice first.');
+    }
+  }
+
+  /** Keeps the ledger entry `sync_<code>` equal to the order's outstanding credit. */
+  private async syncUdhar(tx: Tx, o: OrderWithItems) {
+    const key = { tenantId: o.tenantId, id: `sync_${o.code}` };
+    const owed = subtract(o.total.toNumber(), o.advance.toNumber());
+    if (o.payment !== 'Udaar' || o.status === 'cancelled' || owed <= 0 || !o.shopId) {
+      await tx.udharEntry.deleteMany({ where: key });
+      return;
+    }
+    const data = {
+      shopId: o.shopId,
+      desc: `Order ${o.code}${o.salesman ? ' — ' + o.salesman : ''}`,
+      products: o.items.map((i) => ({ name: i.name, qty: i.qty, price: i.price.toNumber() })),
+      total: o.total, advance: o.advance, udharAmt: owed,
+    };
+    await tx.udharEntry.upsert({
+      where: { tenantId_id: key },
+      create: { ...key, ...data, type: 'udhar', date: dbDate(isoDate(o.createdAt)) },
+      update: data,
+    });
+  }
+
+  private async resolveShop(tx: Tx, tenantId: string, dto: { shop?: string; customer?: string; phone?: string; payment?: string }) {
+    const name = dto.shop?.trim();
+    if (!name) return null;
+    const found = await tx.shop.findFirst({ where: { tenantId, name: { equals: name, mode: 'insensitive' } } });
+    if (found) {
+      if (found.status === 'blocked') throw new BadRequestException('Shop blocked.');
+      return found.id;
+    }
+    if (dto.payment !== 'Udaar') return null;
+    // Credit needs a customer account to be tracked against.
+    const created = await tx.shop.create({
+      data: { tenantId, name, owner: dto.customer ?? '', phone: dto.phone ?? '' },
+    });
+    return created.id;
+  }
+
+  private sum(lines: { qty: number; price: number }[]) {
+    return linesTotal(lines);
+  }
+
+  private async after(user: AuthUser, ids: (string | null)[]) {
+    await this.rt.changed(user.tenantId, 'Order', 'Product', 'Udhar', 'Shop');
+    await this.rt.stockChanged(user.tenantId, ids.filter((x): x is string => !!x));
+  }
+
+  async create(user: AuthUser, dto: OrderDto) {
+    const isSalesman = user.role === 'salesman';
+    const status = isSalesman ? 'pending' : dto.status ?? 'pending';
+    const order = await this.transaction(user.tenantId, async (tx) => {
+      const { products, ...fields } = dto;
+      const lines = await this.buildLines(tx, user, products);
+      const total = this.sum(lines);
+      if (status !== 'cancelled') await this.takeStock(tx, lines);
+      const last = await tx.order.aggregate({ where: { tenantId: user.tenantId }, _max: { seq: true } });
+      const seq = (last._max.seq ?? 0) + 1;
+      const settings = await tx.businessSettings.findUnique({ where: { tenantId: user.tenantId } });
+      const prefix = String((settings?.data as any)?.invoicePrefix || 'INV-').replace(/[^A-Za-z0-9-]/g, '') || 'INV-';
+      const created = await tx.order.create({
+        data: {
+          ...fields,
+          tenantId: user.tenantId, seq, code: `${prefix}${String(seq).padStart(3, '0')}`,
+          salesman: isSalesman ? user.name : fields.salesman ?? '',
+          salesmanId: isSalesman ? user.id : null,
+          shopId: await this.resolveShop(tx, user.tenantId, dto),
+          advance: dto.payment === 'Udaar' ? Math.min(dto.advance ?? 0, total) : 0,
+          total, status,
+          items: { create: lines },
+        },
+        include: withItems,
+      });
+      await this.syncUdhar(tx, created);
+      return created;
+    });
+    await this.after(user, order.items.map((i) => i.productId));
+    return this.view(order, await this.emails(user.tenantId), user);
+  }
+
+  private async find(tx: Tx, user: AuthUser, ref: string) {
+    const order = await tx.order.findFirst({
+      where: { tenantId: user.tenantId, OR: [{ code: ref }, { id: ref }] },
+      include: withItems,
+    });
+    if (!order || (user.role === 'salesman' && order.salesmanId !== user.id)) {
+      throw new NotFoundException('Order not found.');
+    }
+    return order;
+  }
+
+  async update(user: AuthUser, ref: string, dto: OrderPatchDto) {
+    const order = await this.transaction(user.tenantId, async (tx) => {
+      const old = await this.find(tx, user, ref);
+      let patch = dto;
+      if (user.role === 'salesman') {
+        if (old.status === 'cancelled') throw new ForbiddenException('Cancelled orders cannot be edited.');
+        if (dto.products && old.status !== 'pending') {
+          throw new ForbiddenException('Only pending order items can be edited.');
+        }
+        patch = { payment: dto.payment, advance: dto.advance, products: dto.products } as OrderPatchDto;
+      }
+      const { products, ...fields } = patch;
+      const rewrites = !!products || fields.status === 'cancelled'
+        || (fields.shop !== undefined && fields.shop !== old.shop)
+        || (fields.payment !== undefined && fields.payment !== old.payment);
+      if (rewrites || (fields.advance!==undefined && fields.advance!==Number(old.advance))) await this.assertNoReturns(tx, old);
+      const status = fields.status ?? old.status;
+      const lines = products
+        ? await this.buildLines(tx, user, products, old)
+        : old.items.map((i) => ({
+            productId: i.productId, name: i.name, qty: i.qty,
+            price: i.price.toNumber(), cost: i.cost.toNumber(), ctn: i.ctn,
+          }));
+      const stockChanges = !!products || (status === 'cancelled') !== (old.status === 'cancelled');
+      if (stockChanges) {
+        if (old.status !== 'cancelled') await this.returnStock(tx, old);
+        if (status !== 'cancelled') await this.takeStock(tx, lines);
+      }
+      const total = this.sum(lines);
+      const payment = fields.payment ?? old.payment;
+      const shopChanged = (fields.shop !== undefined && fields.shop !== old.shop) || (!old.shopId && payment === 'Udaar');
+      const updated = await tx.order.update({
+        where: { id: old.id },
+        data: {
+          ...fields,
+          total,
+          advance: payment === 'Udaar' ? Math.min(fields.advance ?? old.advance.toNumber(), total) : 0,
+          ...(shopChanged && {
+            shopId: await this.resolveShop(tx, user.tenantId, {
+              shop: fields.shop ?? old.shop, customer: fields.customer ?? old.customer, phone: old.phone, payment,
+            }),
+          }),
+          ...(products && { items: { deleteMany: {}, create: lines } }),
+        },
+        include: withItems,
+      });
+      await this.syncUdhar(tx, updated);
+      return updated;
+    });
+    await this.after(user, order.items.map((i) => i.productId));
+    return this.view(order, await this.emails(user.tenantId), user);
+  }
+
+  async remove(user: AuthUser, ref: string) {
+    const order = await this.transaction(user.tenantId, async (tx) => {
+      const old = await this.find(tx, user, ref);
+      if (user.role === 'salesman' && old.status !== 'pending') {
+        throw new ForbiddenException('Only pending orders can be deleted.');
+      }
+      await this.assertNoReturns(tx, old);
+      if (old.status !== 'cancelled') await this.returnStock(tx, old);
+      await tx.udharEntry.deleteMany({ where: { tenantId: user.tenantId, id: `sync_${old.code}` } });
+      await tx.order.delete({ where: { id: old.id } });
+      return old;
+    });
+    await this.after(user, order.items.map((i) => i.productId));
+    return { success: true };
+  }
+}
